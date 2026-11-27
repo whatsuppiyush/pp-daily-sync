@@ -13,7 +13,9 @@ Rules (agreed 2026-10-18):
      (BacklinkBot DFY "Launch + tool" until the claim campaign has listing URLs), DR 30+ -> Agent
   R2 back catalog starts with the products that fit, split evenly between them (hash of the email)
   R3 one live sequence per person; the next product only after GAP_DAYS of quiet since the last email
-  R4 ladder: BacklinkBot -> XAutoDM -> HearBuyers -> Subreddit Marketing (traction) / ChatterAPI (dev tools)
+  R4 back catalog: B2B splits XAutoDM / HearBuyers / ChatterAPI, consumer apps split Subreddit Marketing / BacklinkBot
+     Launch. Apart from fresh BacklinkBot, only early-stage launches (EARLY_BUCKETS since EARLY_SINCE, DR < EARLY_MAX_DR
+     or unknown)
   R5 at most MAX_PRODUCTS_180D products per person in any 180 days
   R6 one conversation per company: founder mailbox over shared inbox, and no company with a live sequence or a reply
   R7 interested or any unlabelled reply -> off the ladder; not interested -> skip only that product; bounce/unsub -> suppressed
@@ -30,24 +32,25 @@ from push_lists import SOURCE_LINE
 
 API = 'https://api.instantly.ai/api/v2'
 FRESH_DAYS, GAP_DAYS, MAX_PRODUCTS_180D, VERIFY_DAYS, TARGET_WEEKS = 60, 30, 3, 120, 2
+EARLY_SINCE, EARLY_MAX_DR = dt.date(2026, 1, 1), 50     # Piyush 2026-11-27: 2026 founders, early stage
+EARLY_BUCKETS = {'product_hunt', 'product_hunt_archive', 'product_hunt_under_30', 'launch_directories', 'browser_extensions',
+                 'google_play', 'yc'}
 LAUNCH_CLAIM_READY = False      # flip once launch.backlinkbot.ai has a listing per lead and listingUrl is filled
 STARTUP_BUCKETS = ['product_hunt', 'product_hunt_archive', 'product_hunt_under_30', 'launch_directories', 'shopify_app_store',
                    'browser_extensions', 'google_play', 'startups_hiring', 'yc', 'bangalore_startup_map', 'other']
 # product -> Instantly campaign name, or (founder, shared inbox) where the copy is still split by audience
 CAMPAIGN = {
-    'backlinkbot_launch': 'BacklinkBot Launch - Claim listing',
+    'backlinkbot_launch': 'BacklinkBot Launch',
     'backlinkbot_dfy':    ('BacklinkBot - Launch + tool - Founder', 'BacklinkBot - Launch + tool - Team inbox'),
     'backlinkbot':        ('BacklinkBot - Agent - Founder', 'BacklinkBot - Agent - Team inbox'),
-    'xautodm':            'XAutoDM',     # one campaign since 2026-11-09; shared inboxes get {{inboxLine}}
-    'chatterapi':         'ChatterAPI - Builders + founders',
-    'hearbuyers':         'HearBuyers - Founders (one campaign)',
+    'xautodm':            'XAutoDM - short (v4)',     # one campaign per product; shared inboxes get {{inboxLine}}
+    'chatterapi':         'ChatterAPI - short (v4)',
+    'hearbuyers':         'HearBuyers - short (v4)',
     'subredditmarketing': 'Subreddit Marketing - B2B SaaS',
-    'hookads':            'HookAds',
 }
 PRIORITY_DR, PRIORITY_AGE_DAYS = 20, 90       # Piyush 2026-10-20: older startups with DR > 20 go first, every campaign
 FRESH_PRODUCTS = {'backlinkbot', 'backlinkbot_dfy', 'backlinkbot_launch'}   # time-sensitive: launch pitch
 FAMILY = {'backlinkbot_launch': 'backlinkbot', 'backlinkbot_dfy': 'backlinkbot', 'hearbuyers_agencies': 'hearbuyers'}
-TRACTION_LISTS = {'funded', 'hiring', 'revenue'}
 INBOX_ORDER = ['founders', 'founder', 'owner', 'hi', 'hello', 'hey', 'team', 'contact', 'office', 'partnerships', 'marketing',
                'growth', 'info', 'sales']
 BUCKET_LINE = {'product_hunt': 'your Product Hunt launch', 'product_hunt_archive': 'your Product Hunt launch',
@@ -88,6 +91,7 @@ def startups():
       select 'startup' as seg, l.email, l.first_name, l.last_name, l.company, l.website, l.contact_type, l.bucket,
              l.verified, l.reoon_safe, l.reoon_status, l.reoon_checked_at as verified_on,
              c.domain, c.name as company_name, c.domain_rating as dr, c.business_type, c.category, c.lists,
+             coalesce(c.signals->>'tagline', l.ph_tagline) as tagline,
              coalesce(l.ph_launch_date, (c.signals->>'ph_day')::date,          -- real launch dates only: the import date of an
                       to_date(c.signals->>'mdb_week', 'IYYY-"W"IW')) as launched   -- old list is not a launch -> back catalog
       from leads l join companies c on c.domain = l.company_domain
@@ -123,16 +127,18 @@ def yelp():
 # ---- product choice --------------------------------------------------------------------------------------
 def fits(r):
     """Products that suit a startup, as tiers: the first tier is split evenly, the rest is the ladder."""
-    bt, cat, lists = r['business_type'] or '', r['category'] or '', set(r['lists'] or [])
-    traction = bool(TRACTION_LISTS & lists) or r['bucket'] in ('yc', 'startups_hiring') or (r['dr'] or 0) >= 30
+    bt, cat = r['business_type'] or '', r['category'] or ''
     if bt == 'Developer tool / API' or cat in ('AI agents & dev infrastructure', 'Developer tools'):
         return [['chatterapi'], 'xautodm', 'hearbuyers']
-    if r['bucket'] != 'shopify_app_store' and (bt in ('B2C app', 'E-commerce / physical product') or cat == 'E-commerce & retail'
-                                               or r['bucket'] == 'google_play'):
-        return [['hookads'], 'xautodm']                  # Shopify app makers sell to merchants: they stay B2B
-    if bt in ('Agency / services', 'Media / community', 'Marketplace / directory'):
-        return [['xautodm', 'hearbuyers']]
-    return [['xautodm', 'hearbuyers'] + (['subredditmarketing'] if traction else [])]   # B2B SaaS and unclassified
+    if bt in ('B2C app', 'E-commerce / physical product') or cat == 'E-commerce & retail':
+        return [['subredditmarketing', 'backlinkbot_launch'], 'xautodm']
+    return [['xautodm', 'hearbuyers', 'chatterapi'], 'subredditmarketing', 'backlinkbot_launch']
+
+
+def early_stage(r):
+    # web shops list on Product Hunt for the backlink: they are not founders building a product
+    return (r['business_type'] != 'E-commerce / physical product' and r['bucket'] in EARLY_BUCKETS and bool(r['launched']) and r['launched'] >= EARLY_SINCE
+            and (r['dr'] or 0) < EARLY_MAX_DR)
 
 
 def pick(r, done, today):
@@ -150,12 +156,12 @@ def pick(r, done, today):
         if r['rating'] and r['review_count']: return 'yelp_local', f"{r['review_count']} reviews"
         return None, 'Yelp listing without reviews'
     fresh = r['launched'] and (today - r['launched']).days <= FRESH_DAYS
-    if 'backlinkbot' not in done and fresh:
-        if r['dr'] is None: return None, 'no DR yet'
+    if 'backlinkbot' not in done and fresh and r['dr'] is not None:      # BacklinkBot picks its offer by DR
         if r['dr'] >= 30: return 'backlinkbot', f"fresh, DR {r['dr']}"
         return ('backlinkbot_launch' if LAUNCH_CLAIM_READY else 'backlinkbot_dfy'), f"fresh, DR {r['dr']} < 30"
+    if not early_stage(r): return None, 'not an early-stage 2026 launch'
     tiers = fits(r)
-    first = [p for p in tiers[0] if p not in done]
+    first = [p for p in tiers[0] if FAMILY.get(p, p) not in done]
     if first:
         p = first[int(hashlib.md5(r['email'].encode()).hexdigest(), 16) % len(first)]
         return p, f"{'after BacklinkBot' if fresh else 'back catalog'}, {r['business_type'] or 'unclassified'}"
@@ -167,7 +173,7 @@ def pick(r, done, today):
 def variables(r):
     first = (r['first_name'] or '').strip()
     local = r['email'].split('@')[0].lower()
-    if first.lower() in ('', 'there', 'hi', 'hello', 'team', 'admin', 'info', 'office') or any(ch.isdigit() for ch in first) \
+    if len(first) < 2 or '.' in first or first.lower() in ('there', 'hi', 'hello', 'team', 'admin', 'info', 'office') or any(ch.isdigit() for ch in first) \
             or (first.lower() == local and len(first) > 10):          # "Podcaststotext" is a mailbox, not a name
         first = None
     company = r['company_name'] or r['company'] or r['domain']
@@ -179,6 +185,8 @@ def variables(r):
                     if l in (r['lists'] or [])), None)
         v['sourceLine'] = SOURCE_LINE[src] if src else BUCKET_LINE.get(r['bucket'], 'your launch').format(c=company)
         v['domainRating'] = r['dr']
+        tag = ' '.join((r.get('tagline') or '').split()).strip('"').rstrip('. ')
+        v['taglineLine'] = f': "{tag}"' if tag and len(tag) <= 90 else None
     if r['seg'] == 'agency':
         v['sourceLine'] = f'{company}'
     if r['seg'] == 'yelp':
