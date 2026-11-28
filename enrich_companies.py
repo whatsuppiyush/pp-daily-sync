@@ -89,8 +89,11 @@ if a.step in ('dr', 'all'):
         req = urllib.request.Request('https://api.dataforseo.com/v3/backlinks/bulk_ranks/live',
                                      json.dumps([{'targets': batch, 'rank_scale': 'one_hundred'}]).encode(),
                                      {'Authorization': 'Basic ' + DFS, 'Content-Type': 'application/json'})
-        t = json.load(urllib.request.urlopen(req, timeout=180))['tasks'][0]
-        if t['status_code'] != 20000: raise SystemExit(f"DR batch {i}: {t['status_code']} {t['status_message']}")
+        try:
+            t = json.load(urllib.request.urlopen(req, timeout=180))['tasks'][0]
+            if t['status_code'] != 20000: raise RuntimeError(f"{t['status_code']} {t['status_message']}")
+        except Exception as e:     # DataForSEO empty or down must not block sites + classify; unchecked DR retries next run
+            print(f'DR batch {i // 1000 + 1} failed, skipping DR: {e}', flush=True); break
         rank = {it['target']: it['rank'] for it in (t['result'][0]['items'] or [])}
         now = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
         # a domain DataForSEO has never seen comes back without a rank: that is DR 0, not unknown
