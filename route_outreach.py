@@ -13,6 +13,8 @@ Rules (agreed 2026-10-18):
      (BacklinkBot DFY "Launch + tool" until the claim campaign has listing URLs), DR 30+ -> Agent
   R2 back catalog starts with the products that fit, split evenly between them (hash of the email)
   R3 one live sequence per person; the next product only after GAP_DAYS of quiet since the last email
+     (REUSE_GAP_DAYS when the only history is a finished, unanswered BacklinkBot sequence). A lead Instantly
+     already holds in another campaign is copied across from there, since /leads/add skips it
   R4 back catalog: B2B splits XAutoDM / HearBuyers / ChatterAPI, consumer apps split Subreddit Marketing / BacklinkBot
      Launch. Apart from fresh BacklinkBot, only early-stage launches (EARLY_BUCKETS since EARLY_SINCE, DR < EARLY_MAX_DR
      or unknown)
@@ -26,13 +28,14 @@ One campaign per product, split by offer and not by kind of lead (Piyush, 2026-1
 (us_agency_owners_2025) join the same XAutoDM / HearBuyers split as startups. Yelp businesses are not routed:
 both Yelp campaigns are paused. Their rules stay in pick() for a restart.
 """
-import argparse, collections, datetime as dt, hashlib, json, urllib.error, urllib.request
+import argparse, collections, datetime as dt, hashlib, json, time, urllib.error, urllib.request
 from core import DB, ENV
 from push_lists import SOURCE_LINE
 
 API = 'https://api.instantly.ai/api/v2'
 FRESH_DAYS, GAP_DAYS, MAX_PRODUCTS_180D, VERIFY_DAYS, TARGET_WEEKS = 60, 30, 3, 120, 2
 EARLY_SINCE, EARLY_MAX_DR = dt.date(2026, 1, 1), 50     # Piyush 2026-11-27: 2026 founders, early stage
+REUSE_GAP_DAYS = 7    # Piyush 2026-12-03: a finished, unanswered BacklinkBot sequence passes to the next product after a week
 EARLY_BUCKETS = {'product_hunt', 'product_hunt_archive', 'product_hunt_under_30', 'launch_directories', 'browser_extensions',
                  'google_play', 'yc'}
 LAUNCH_CLAIM_READY = False      # flip once launch.backlinkbot.ai has a listing per lead and listingUrl is filled
@@ -78,11 +81,34 @@ SKIP_DOMAINS = {'qq.com', '163.com', '126.com', 'yeah.net', 'sina.com', 'example
 ENGAGED = "coalesce(l.best_bucket, 'Not contacted') not in ('Hot', 'Replied', 'Neutral', 'Bounced', 'Unsubscribed')"
 
 
-def call(path, body=None):
+def call(path, body=None, method=None):
     req = urllib.request.Request(API + path, json.dumps(body, default=str).encode() if body is not None else None,
                                  {'Authorization': f"Bearer {ENV['INSTANTLY_API_KEY']}", 'Content-Type': 'application/json',
-                                  'User-Agent': 'pp-daily-sync/1.0'})
+                                  'User-Agent': 'pp-daily-sync/1.0'}, method=method)
     return json.load(urllib.request.urlopen(req, timeout=120))
+
+
+def copy_in(rows, src, to_id):
+    """Instantly's /leads/add skips a lead that already sits in another campaign of the workspace (a finished
+    BacklinkBot sequence, say), so copy those across from where they sit, then refresh their variables.
+    rows: email -> lead row, src: email -> campaign id it sits in. Returns the emails now in to_id."""
+    by = collections.defaultdict(list)
+    for e, cid in src.items():
+        hit = [l for l in call('/leads/list', {'search': e, 'campaign': cid, 'limit': 5})['items'] if l['email'].lower() == e]
+        if hit: by[cid].append(hit[0]['id'])
+    for cid, ids in by.items():
+        for i in range(0, len(ids), 100):
+            job = call('/leads/move', {'ids': ids[i:i + 100], 'campaign': cid, 'to_campaign_id': to_id,
+                                       'copy_leads': True, 'check_duplicates_in_campaigns': False})
+            while job.get('status') not in ('success', 'failed'):
+                time.sleep(3); job = call(f"/background-jobs/{job['id']}")
+            if job['status'] != 'success': raise SystemExit(f'Instantly copy job {job["id"]} failed; nothing recorded for it')
+    done = set()
+    for e in src:
+        for l in call('/leads/list', {'search': e, 'campaign': to_id, 'limit': 5})['items']:
+            if l['email'].lower() == e:
+                call(f"/leads/{l['id']}", {'custom_variables': variables(rows[e])}, 'PATCH'); done.add(e)
+    return done
 
 
 # ---- candidates per segment ---------------------------------------------------------------------------
@@ -235,7 +261,8 @@ def main():
     for r in per_co.values():
         h = hist.get(r['email'], [])
         if any(o['outcome'] in ('interested', 'replied') for o in h): why['replied before'] += 1; continue      # R7
-        if h and (now - max(o['at'] for o in h)).days < GAP_DAYS: why[f'emailed in the last {GAP_DAYS} days'] += 1; continue  # R3
+        gap = REUSE_GAP_DAYS if h and all(FAMILY.get(o['product'], o['product']) == 'backlinkbot' and o['outcome'] == 'completed' for o in h) else GAP_DAYS
+        if h and (now - max(o['at'] for o in h)).days < gap: why[f'emailed in the last {gap} days'] += 1; continue  # R3
         if len({FAMILY.get(o['product'], o['product']) for o in h if (now - o['at']).days <= 180}) >= MAX_PRODUCTS_180D:
             why['3 products in 180 days'] += 1; continue                                                    # R5
         if not r['reoon_safe']: why[f"not Reoon-verified ({r['reoon_status'] or 'never checked'})"] += 1; continue  # R8
@@ -254,6 +281,7 @@ def main():
         plan[p].sort(key=lambda r: (not priority(r), -(r.get('dr') or 0)))
 
     camps = {c['name']: c for c in call('/campaigns?limit=100')['items']}
+    live = {c['id'] for c in camps.values()}
     queued = collections.Counter(o['campaign_id'] for hs in hist.values() for o in hs if o['outcome'] == 'queued')
     STATE = {0: 'draft', 1: 'active', 2: 'paused', 3: 'done'}
     print(f"{'product':20} {'due':>6} {'push':>5}  campaign [state, already queued]")
@@ -285,19 +313,23 @@ def main():
         for i in range(0, len(take), 500):
             batch = [r for r in take[i:i + 500] if r.get('reoon_safe')]
             if not batch: continue
+            src = {r['email']: o['campaign_id'] for r in batch for o in hist.get(r['email'], []) if o['campaign_id'] in live}
             leads = [{'email': r['email'], 'first_name': r['first_name'], 'last_name': r['last_name'],
                       'company_name': r['company_name'] or r['company'], 'website': r['website'],
-                      'custom_variables': variables(r)} for r in batch]
+                      'custom_variables': variables(r)} for r in batch if r['email'] not in src]
             try:
-                res = call('/leads/add', {'campaign_id': c['id'], 'skip_if_in_campaign': True, 'leads': leads})
+                res = call('/leads/add', {'campaign_id': c['id'], 'skip_if_in_campaign': True, 'leads': leads}) if leads else {}
+                copied = copy_in({r['email']: r for r in batch}, src, c['id']) if src else set()
             except urllib.error.HTTPError as e:
                 raise SystemExit(f"{c['name']}: Instantly HTTP {e.code} {e.read()[:300]!r}; nothing recorded for this batch")
             with DB.conn.transaction():
                 for r in batch:
+                    if r['email'] in src and r['email'] not in copied: continue     # copy failed: leave it for the next run
                     DB.execute("""insert into outreach (email, campaign_id, campaign_name, product, outcome, added_at, dr_at_push, route_reason)
                                   values (%s, %s, %s, %s, 'queued', now(), %s, %s) on conflict do nothing""",
                                (r['email'], c['id'], c['name'], p, r.get('dr'), r['_reason']))
-            print(f"{c['name']}: +{res.get('leads_uploaded')} (skipped {res.get('skipped_count')}, invalid {res.get('invalid_email_count')})")
+            print(f"{c['name']}: +{res.get('leads_uploaded', 0)} (skipped {res.get('skipped_count', 0)}, invalid {res.get('invalid_email_count', 0)})"
+                  f", copied from other campaigns {len(copied)} of {len(src)}")
 
 
 if __name__ == '__main__':
